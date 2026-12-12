@@ -2,18 +2,13 @@ package com.termux.terminal;
 
 import android.annotation.SuppressLint;
 import android.os.Handler;
+import android.os.Looper;
 import android.os.Message;
-import android.system.ErrnoException;
-import android.system.Os;
-import android.system.OsConstants;
 
 import java.io.File;
-import java.io.FileDescriptor;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.reflect.Field;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,7 +42,7 @@ public final class TerminalSession extends TerminalOutput {
     private final AtomicBoolean mNewInputMessagePending = new AtomicBoolean();
     /**
      * A queue written to from the main thread due to user interaction, and read by another thread which forwards by
-     * writing to the {@link #mTerminalFileDescriptor}.
+     * writing to the {@link TerminalProcess}'s output stream.
      */
     final ByteQueue mTerminalToProcessIOQueue = new ByteQueue(4096);
     /** Buffer to write translate code points into utf8 before writing to mTerminalToProcessIOQueue */
@@ -62,31 +57,47 @@ public final class TerminalSession extends TerminalOutput {
     /** The exit status of the shell process. Only valid if ${@link #mShellPid} is -1. */
     int mShellExitStatus;
 
-    /**
-     * The file descriptor referencing the master half of a pseudo-terminal pair, resulting from calling
-     * {@link JNI#createSubprocess(String, String, String[], String[], int[], int, int, int, int)}.
-     */
-    private int mTerminalFileDescriptor;
+    /** Whether the pty exists and can be written to. Set by {@link #initializeEmulator}. */
+    private volatile boolean mStarted;
 
     /** Set by the application for user identification of session, not by terminal. */
     public String mSessionName;
 
     final Handler mMainThreadHandler = new MainThreadHandler();
 
-    private final String mShellPath;
-    private final String mCwd;
-    private final String[] mArgs;
-    private final String[] mEnv;
+    /** The pty and the program on it: spawned here by default, supplied by the host otherwise. */
+    private final TerminalProcess mProcess;
     private final Integer mTranscriptRows;
 
 
     private static final String LOG_TAG = "TerminalSession";
 
+    /**
+     * A session that spawns its own process on a pty, the way this emulator always has.
+     *
+     * <p>{@code shellPath} and {@code cwd} are joined against the host's own filesystem, so this
+     * constructor is for a program this process can run directly.
+     */
     public TerminalSession(String shellPath, String cwd, String[] args, String[] env, Integer transcriptRows, TerminalSessionClient client) {
-        this.mShellPath = shellPath;
-        this.mCwd = cwd;
-        this.mArgs = args;
-        this.mEnv = env;
+        this(new JniTerminalProcess(shellPath, cwd, args, env, client), transcriptRows, client);
+    }
+
+    /**
+     * A session driven by a pty the caller owns.
+     *
+     * <p>This is how a host that created the terminal elsewhere -- a container runtime handing over
+     * a pty over {@code SCM_RIGHTS}, say -- reuses this emulator: it supplies the process, and the
+     * session runs the same reader, writer and waiter threads over it, so the screen behaves
+     * identically and the host's own session semantics are the ones that apply.
+     *
+     * <p>The session does not take ownership of the process's other resources: closing the session
+     * closes the pty (through {@link TerminalProcess#close()}), which is what ends it.
+     */
+    public TerminalSession(TerminalProcess process, Integer transcriptRows, TerminalSessionClient client) {
+        if (process == null) {
+            throw new IllegalArgumentException("A TerminalProcess is required");
+        }
+        this.mProcess = process;
         this.mTranscriptRows = transcriptRows;
         this.mClient = client;
     }
@@ -107,7 +118,7 @@ public final class TerminalSession extends TerminalOutput {
         if (mEmulator == null) {
             initializeEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
         } else {
-            JNI.setPtyWindowSize(mTerminalFileDescriptor, rows, columns, cellWidthPixels, cellHeightPixels);
+            mProcess.setWindowSize(rows, columns, cellWidthPixels, cellHeightPixels);
             mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
         }
     }
@@ -127,19 +138,23 @@ public final class TerminalSession extends TerminalOutput {
         mEmulator = new TerminalEmulator(this, columns, rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mClient);
 
         int[] processId = new int[1];
-        mTerminalFileDescriptor = JNI.createSubprocess(mShellPath, mCwd, mArgs, mEnv, processId, rows, columns, cellWidthPixels, cellHeightPixels);
+        mProcess.start(rows, columns, cellWidthPixels, cellHeightPixels, processId);
         mShellPid = processId[0];
+        mStarted = true;
         mClient.setTerminalShellPid(this, mShellPid);
 
-        final FileDescriptor terminalFileDescriptorWrapped = wrapFileDescriptor(mTerminalFileDescriptor, mClient);
+        // The pty's streams come from the process, so a host whose pty is not a plain file
+        // descriptor (a container's pty relayed over a socket, say) serves it the same way.
+        final InputStream termIn = mProcess.input();
+        final OutputStream termOut = mProcess.output();
 
         new Thread("TermSessionInputReader[pid=" + mShellPid + "]") {
             @Override
             public void run() {
-                try (InputStream termIn = new FileInputStream(terminalFileDescriptorWrapped)) {
+                try (InputStream in = termIn) {
                     final byte[] buffer = new byte[4096];
                     while (true) {
-                        int read = termIn.read(buffer);
+                        int read = in.read(buffer);
                         if (read == -1) return;
                         if (!mProcessToTerminalIOQueue.write(buffer, 0, read)) return;
 
@@ -161,11 +176,11 @@ public final class TerminalSession extends TerminalOutput {
             @Override
             public void run() {
                 final byte[] buffer = new byte[4096];
-                try (FileOutputStream termOut = new FileOutputStream(terminalFileDescriptorWrapped)) {
+                try (OutputStream out = termOut) {
                     while (true) {
                         int bytesToWrite = mTerminalToProcessIOQueue.read(buffer, true);
                         if (bytesToWrite == -1) return;
-                        termOut.write(buffer, 0, bytesToWrite);
+                        out.write(buffer, 0, bytesToWrite);
                     }
                 } catch (IOException e) {
                     // Ignore.
@@ -176,7 +191,7 @@ public final class TerminalSession extends TerminalOutput {
         new Thread("TermSessionWaiter[pid=" + mShellPid + "]") {
             @Override
             public void run() {
-                int processExitCode = JNI.waitFor(mShellPid);
+                int processExitCode = mProcess.waitFor();
                 mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, processExitCode));
             }
         }.start();
@@ -186,7 +201,10 @@ public final class TerminalSession extends TerminalOutput {
     /** Write data to the shell process. */
     @Override
     public void write(byte[] data, int offset, int count) {
-        if (mShellPid > 0) mTerminalToProcessIOQueue.write(data, offset, count);
+        // Guarded by whether the pty exists, NOT by `mShellPid > 0`: a pty the host owns may have no
+        // single program to name (pid 0 is a container's console), yet it is running and reads what
+        // is written to it. Input before the pty exists is still dropped.
+        if (mStarted) mTerminalToProcessIOQueue.write(data, offset, count);
     }
 
     /** Write the Unicode code point to the terminal encoded in UTF-8. */
@@ -241,14 +259,10 @@ public final class TerminalSession extends TerminalOutput {
         notifyScreenUpdate();
     }
 
-    /** Finish this terminal session by sending SIGKILL to the shell. */
+    /** Finish this terminal session by ending the running program (SIGKILL, where the host can). */
     public void finishIfRunning() {
         if (isRunning()) {
-            try {
-                Os.kill(mShellPid, OsConstants.SIGKILL);
-            } catch (ErrnoException e) {
-                Logger.logWarn(mClient, LOG_TAG, "Failed sending SIGKILL: " + e.getMessage());
-            }
+            mProcess.kill();
         }
     }
 
@@ -258,11 +272,12 @@ public final class TerminalSession extends TerminalOutput {
             mShellPid = -1;
             mShellExitStatus = exitStatus;
         }
+        mStarted = false;
 
         // Stop the reader and writer threads, and close the I/O streams
         mTerminalToProcessIOQueue.close();
         mProcessToTerminalIOQueue.close();
-        JNI.close(mTerminalFileDescriptor);
+        mProcess.close();
     }
 
     @Override
@@ -324,27 +339,15 @@ public final class TerminalSession extends TerminalOutput {
         return null;
     }
 
-    private static FileDescriptor wrapFileDescriptor(int fileDescriptor, TerminalSessionClient client) {
-        FileDescriptor result = new FileDescriptor();
-        try {
-            Field descriptorField;
-            try {
-                descriptorField = FileDescriptor.class.getDeclaredField("descriptor");
-            } catch (NoSuchFieldException e) {
-                // For desktop java:
-                descriptorField = FileDescriptor.class.getDeclaredField("fd");
-            }
-            descriptorField.setAccessible(true);
-            descriptorField.set(result, fileDescriptor);
-        } catch (NoSuchFieldException | IllegalAccessException | IllegalArgumentException e) {
-            Logger.logStackTraceWithMessage(client, LOG_TAG, "Error accessing FileDescriptor#descriptor private field", e);
-            System.exit(1);
-        }
-        return result;
-    }
-
     @SuppressLint("HandlerLeak")
     class MainThreadHandler extends Handler {
+
+        MainThreadHandler() {
+            // The session is documented to be driven from the main thread, and a host that supplies
+            // its own TerminalProcess may well build it on a worker thread: bind to the main looper
+            // explicitly rather than to whatever Looper the constructing thread happens to have.
+            super(Looper.getMainLooper());
+        }
 
         final byte[] mReceiveBuffer = new byte[64 * 1024];
 
