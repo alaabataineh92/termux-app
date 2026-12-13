@@ -153,15 +153,46 @@ public class TermuxSession {
             Joiner.on("\n").join(environmentArray));
 
         Logger.logDebug(LOG_TAG, "Running \"" + executionCommand.getCommandIdAndLabelLogString() + "\" TermuxSession");
-        TerminalSession terminalSession = new TerminalSession(executionCommand.executable,
-            executionCommand.workingDirectory, executionCommand.arguments, environmentArray,
-            executionCommand.terminalTranscriptRows, terminalSessionClient);
+        final TerminalSession terminalSession;
+        if (sSessionFactory != null) {
+            // The host supplies the pty (D-P8-16): a container runtime hands over a pty it opened
+            // while the terminal still behaves exactly like Termux's own.
+            terminalSession = sSessionFactory.create(executionCommand, terminalSessionClient);
+        } else {
+            terminalSession = new TerminalSession(executionCommand.executable,
+                executionCommand.workingDirectory, executionCommand.arguments, environmentArray,
+                executionCommand.terminalTranscriptRows, terminalSessionClient);
+        }
+        if (terminalSession == null) {
+            return null;
+        }
 
         if (executionCommand.shellName != null) {
             terminalSession.mSessionName = executionCommand.shellName;
         }
 
         return new TermuxSession(terminalSession, executionCommand, termuxSessionClient, setStdoutOnExit);
+    }
+
+    /**
+     * Creates the {@link TerminalSession} for an {@link ExecutionCommand}.
+     *
+     * <p>The default is {@link #create} spawning a program on a pty Termux opens itself. A host
+     * that already owns the pty -- a container runtime relaying one over a local socket, say --
+     * sets this instead, and every session the screen asks for is then that pty.
+     */
+    public interface SessionFactory {
+        /** Returns the session to run {@code command} on, or {@code null} if it cannot be created. */
+        @Nullable
+        TerminalSession create(@NonNull ExecutionCommand command,
+                               @NonNull TerminalSessionClient terminalSessionClient);
+    }
+
+    @Nullable private static SessionFactory sSessionFactory;
+
+    /** Sets the session factory; {@code null} restores the stock behaviour. */
+    public static void setSessionFactory(@Nullable SessionFactory factory) {
+        sSessionFactory = factory;
     }
 
     /**

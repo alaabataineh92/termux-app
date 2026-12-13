@@ -199,6 +199,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         Logger.logDebug(LOG_TAG, "onCreate");
         mIsOnResumeAfterOnCreate = true;
 
+        // A host may embed this screen (D-P8-16). It runs before anything else because the screen
+        // binds its service and asks for a session during onCreate, and that session must already be
+        // the host's. With no host set this does nothing and Termux behaves as upstream does.
+        TermuxHost.onCreate(this, getIntent());
+
         if (savedInstanceState != null)
             mIsActivityRecreated = savedInstanceState.getBoolean(ARG_ACTIVITY_RECREATED, false);
 

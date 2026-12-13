@@ -61,8 +61,31 @@ final class TermuxInstaller {
 
     private static final String LOG_TAG = "TermuxInstaller";
 
+    /**
+     * Whether a bootstrap may be installed at all.
+     *
+     * <p>{@code true} by default. The fork's host sets this to {@code false} (D-P8-16): its
+     * terminal screen runs a program inside a container, whose pty comes from that container's
+     * runtime, so there is no prefix to install and nothing to download. With it off,
+     * {@link #setupBootstrapIfNeeded} runs its continuation directly and never touches the
+     * network, the zip or {@code $PREFIX}.
+     */
+    static volatile boolean sBootstrapAllowed = true;
+
+    /** Turns bootstrap installation on or off, for a host that embeds Termux's screen. */
+    static void setBootstrapAllowed(boolean allowed) {
+        sBootstrapAllowed = allowed;
+    }
+
     /** Performs bootstrap setup if necessary. */
     static void setupBootstrapIfNeeded(final Activity activity, final Runnable whenDone) {
+        if (!sBootstrapAllowed) {
+            // The host runs its sessions on a pty it owns: no prefix, no download, nothing to test.
+            Logger.logInfo(LOG_TAG, "Bootstrap setup is disabled; running the continuation directly.");
+            whenDone.run();
+            return;
+        }
+
         String bootstrapErrorMessage;
         Error filesDirectoryAccessibleError;
 

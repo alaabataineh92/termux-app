@@ -348,8 +348,16 @@ public final class TermuxConstants {
 
     /** Termux app name */
     public static final String TERMUX_APP_NAME = "Termux"; // Default: "Termux"
-    /** Termux package name */
-    public static final String TERMUX_PACKAGE_NAME = "com.termux"; // Default: "com.termux"
+    /**
+     * The package this app runs in.
+     *
+     * <p>Changed from {@code "com.termux"} by the fork: Termux's screen is compiled INTO the
+     * lxc-android app (D-P8-16), so every path and authority below has to name that app. Upstream's
+     * own documentation lists this constant as one of the places to change when the package name
+     * changes, alongside the source of truth at build time (the {@code TERMUX_PACKAGE_NAME} manifest
+     * placeholder, filled from {@code lxc.applicationId}).
+     */
+    public static final String TERMUX_PACKAGE_NAME = "com.alaabataineh92.lxcandroid"; // Default: "com.termux"
     /** Termux GitHub repo name */
     public static final String TERMUX_GITHUB_REPO_NAME = "termux-app"; // Default: "termux-app"
     /** Termux GitHub repo url */
